@@ -67,8 +67,12 @@ __constant__ float  cuConstColorRamp[COLOR_MAP_SIZE][3];
 #include "noiseCuda.cu_inl"
 #include "lookupColor.cu_inl"
 
-// One thread per pixel, in BLOCK_DIM x BLOCK_DIM thread blocks.
+// One thread block renders one BLOCK_DIM x BLOCK_DIM tile of pixels, one thread per pixel.
 #define BLOCK_DIM 16
+#define BLOCKSIZE (BLOCK_DIM * BLOCK_DIM)
+#define SCAN_BLOCK_DIM BLOCKSIZE  // needed by sharedMemExclusiveScan
+#include "exclusiveScan.cu_inl"
+#include "circleBoxTest.cu_inl"
 
 
 // kernelClearImageSnowflake -- (CUDA device code)
@@ -379,37 +383,90 @@ shadePixel(int circleIndex, float2 pixelCenter, float4 c, bool snow, float4& pix
     pixel.w = alpha + pixel.w;
 }
 
-// kernelRenderPixels -- (CUDA device code)
+// kernelRenderTiles -- (CUDA device code)
 //
-// Correct-but-slow baseline: one thread per pixel, and every thread walks ALL
-// circles in index order. Atomicity holds because only this thread touches its
-// pixel; order holds because the loop runs in circle order. It is slow because
-// every pixel tests every circle, even circles nowhere near it.
-__global__ void kernelRenderPixels() {
+// One block owns one BLOCK_DIM x BLOCK_DIM tile; one thread owns one pixel of it.
+//   Atomicity: a pixel is read, blended and written only by its own thread, in a register.
+//   Order:     every thread walks the circles in increasing index order.
+// The block walks the circle array in batches of BLOCKSIZE. For each batch it
+//   1. tests one circle per thread against the tile (parallel across circles),
+//   2. compacts the survivors into a list with an exclusive scan, which keeps them
+//      in index order,
+//   3. lets every thread blend the listed circles into its pixel (parallel across pixels).
+__global__ void kernelRenderTiles() {
 
+    __shared__ uint   sInTile[BLOCKSIZE];        // 1 if circle (batch + t) touches the tile
+    __shared__ uint   sSlot[BLOCKSIZE];          // exclusive scan of sInTile = slot in list
+    __shared__ uint   sScratch[2 * BLOCKSIZE];   // scratch for sharedMemExclusiveScan
+    __shared__ int    sCircleIndex[BLOCKSIZE];   // the batch's circles that touch the tile...
+    __shared__ float4 sCircle[BLOCKSIZE];        // ...and their position (xyz) and radius (w)
+
+    const int numCircles = cuConstRendererParams.numCircles;
     const int width = cuConstRendererParams.imageWidth;
     const int height = cuConstRendererParams.imageHeight;
     const bool snow = cuConstRendererParams.sceneName == SNOWFLAKES ||
                       cuConstRendererParams.sceneName == SNOWFLAKES_SINGLE_FRAME;
 
-    int pixelX = blockIdx.x * blockDim.x + threadIdx.x;
-    int pixelY = blockIdx.y * blockDim.y + threadIdx.y;
-    if (pixelX >= width || pixelY >= height)
-        return;
+    // Row-major linear index, so threads 0-31 are one warp (exclusiveScan.cu_inl needs this).
+    const int t = threadIdx.y * BLOCK_DIM + threadIdx.x;
+    const int pixelX = blockIdx.x * BLOCK_DIM + threadIdx.x;
+    const int pixelY = blockIdx.y * BLOCK_DIM + threadIdx.y;
+    // Threads past the image edge still test circles and reach every __syncthreads(),
+    // they just own no pixel. Needed whenever the image size is not a multiple of BLOCK_DIM.
+    const bool inImage = pixelX < width && pixelY < height;
 
-    // same expression as the CPU reference, so borderline pixels round the same way
-    float2 pixelCenter = make_float2((1.f / width) * (static_cast<float>(pixelX) + 0.5f),
-                                     (1.f / height) * (static_cast<float>(pixelY) + 0.5f));
+    // The tile in the normalised [0,1]^2 space that circle positions use.
+    const float invWidth = 1.f / width;
+    const float invHeight = 1.f / height;
+    const float boxL = invWidth * (blockIdx.x * BLOCK_DIM);
+    const float boxR = invWidth * min((int)(blockIdx.x + 1) * BLOCK_DIM, width);
+    const float boxB = invHeight * (blockIdx.y * BLOCK_DIM);
+    const float boxT = invHeight * min((int)(blockIdx.y + 1) * BLOCK_DIM, height);
+
+    const float2 pixelCenter = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
+                                           invHeight * (static_cast<float>(pixelY) + 0.5f));
     float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * width + pixelX)]);
-    float4 pixel = *imgPtr;
+    float4 pixel = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (inImage)
+        pixel = *imgPtr;  // the cleared background; the only global read of this pixel
 
-    for (int i = 0; i < cuConstRendererParams.numCircles; i++) {
-        float3 p = *(float3*)(&cuConstRendererParams.position[3 * i]);
-        shadePixel(i, pixelCenter, make_float4(p.x, p.y, p.z, cuConstRendererParams.radius[i]),
-                   snow, pixel);
+    for (int batch = 0; batch < numCircles; batch += BLOCKSIZE) {
+
+        // 1. One circle per thread: does it touch this tile?
+        int circleIndex = batch + t;
+        float4 c = make_float4(0.f, 0.f, 0.f, 0.f);
+        uint inTile = 0;
+        if (circleIndex < numCircles) {
+            float3 p = *(float3*)(&cuConstRendererParams.position[3 * circleIndex]);
+            c = make_float4(p.x, p.y, p.z, cuConstRendererParams.radius[circleIndex]);
+            inTile = circleInBoxConservative(c.x, c.y, c.w, boxL, boxR, boxT, boxB) &&
+                     circleInBox(c.x, c.y, c.w, boxL, boxR, boxT, boxB);
+        }
+        sInTile[t] = inTile;
+        __syncwarp();  // the warp scan uses __activemask(): enter it with all 32 lanes, not split by the if above
+
+        // 2. Exclusive scan: circle t's slot = number of earlier circles in the batch that
+        //    touch the tile. Slots therefore preserve circle order.
+        sharedMemExclusiveScan(t, sInTile, sSlot, sScratch, BLOCKSIZE);
+        __syncthreads();  // (A) every thread's slot is visible to every other thread
+
+        int count = sSlot[BLOCKSIZE - 1] + sInTile[BLOCKSIZE - 1];
+        if (inTile) {
+            sCircleIndex[sSlot[t]] = circleIndex;
+            sCircle[sSlot[t]] = c;
+        }
+        __syncthreads();  // (B) the list is complete before anyone reads it
+
+        // 3. Blend the listed circles into this thread's pixel, in index order.
+        if (inImage) {
+            for (int i = 0; i < count; i++)
+                shadePixel(sCircleIndex[i], pixelCenter, sCircle[i], snow, pixel);
+        }
+        __syncthreads();  // (C) nobody overwrites the list while someone is still reading it
     }
 
-    *imgPtr = pixel;
+    if (inImage)
+        *imgPtr = pixel;  // the only global write of this pixel
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -621,11 +678,11 @@ CudaRenderer::advanceAnimation() {
 void
 CudaRenderer::render() {
 
-    // one thread per pixel; round up so partial edge blocks are covered
+    // one block per tile, one thread per pixel; round up so partial edge tiles are covered
     dim3 blockDim(BLOCK_DIM, BLOCK_DIM);
     dim3 gridDim((image->width + BLOCK_DIM - 1) / BLOCK_DIM,
                  (image->height + BLOCK_DIM - 1) / BLOCK_DIM);
 
-    kernelRenderPixels<<<gridDim, blockDim>>>();
+    kernelRenderTiles<<<gridDim, blockDim>>>();
     cudaCheckError(cudaDeviceSynchronize());  // also reports a failed launch
 }
