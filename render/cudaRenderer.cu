@@ -68,7 +68,7 @@ __constant__ float  cuConstColorRamp[COLOR_MAP_SIZE][3];
 #include "lookupColor.cu_inl"
 
 // One thread block renders one BLOCK_DIM x BLOCK_DIM tile of pixels, one thread per pixel.
-#define BLOCK_DIM 16
+#define BLOCK_DIM 32
 #define BLOCKSIZE (BLOCK_DIM * BLOCK_DIM)
 #define SCAN_BLOCK_DIM BLOCKSIZE  // needed by sharedMemExclusiveScan
 #include "exclusiveScan.cu_inl"
