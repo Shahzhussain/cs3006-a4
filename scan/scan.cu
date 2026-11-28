@@ -27,6 +27,28 @@ static inline int nextPow2(int n) {
     return n;
 }
 
+// One up-sweep level: thread k owns the pair that starts at i = k * 2*twod and adds the
+// left half's sum into the right half's last slot.
+__global__ void upsweep_kernel(int* data, int twod, int numThreads) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < numThreads) {
+        int i = k * 2 * twod;
+        data[i + 2 * twod - 1] += data[i + twod - 1];
+    }
+}
+
+// One down-sweep level: the left half gets the parent's prefix, the right half gets the
+// parent's prefix plus the left half's sum.
+__global__ void downsweep_kernel(int* data, int twod, int numThreads) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < numThreads) {
+        int i = k * 2 * twod;
+        int left = data[i + twod - 1];
+        data[i + twod - 1] = data[i + 2 * twod - 1];
+        data[i + 2 * twod - 1] += left;
+    }
+}
+
 // exclusive_scan --
 //
 // Implementation of an exclusive scan on global memory array `input`,
@@ -54,7 +76,26 @@ void exclusive_scan(int* input, int N, int* result)
     // to CUDA kernel functions (that you must write) to implement the
     // scan.
 
+    // In place on `result` (cudaScan already copied the input there); `input` is unused.
+    // One thread per iteration of the inner parallel loop, and only for pairs that start
+    // below N: a pair starting at i >= N touches only padding slots >= N, and no slot < N
+    // ever reads one of those (see GUIDE.md), so skipping them is exact and saves up to
+    // ~40% of the memory traffic when N is just above a power of two.
+    int rounded = nextPow2(N);
 
+    for (int twod = 1; twod < rounded / 2; twod *= 2) {
+        int numThreads = (N + 2 * twod - 1) / (2 * twod);
+        int blocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        upsweep_kernel<<<blocks, THREADS_PER_BLOCK>>>(result, twod, numThreads);
+    }
+
+    cudaMemset(result + rounded - 1, 0, sizeof(int));  // the root's prefix is 0
+
+    for (int twod = rounded / 2; twod >= 1; twod /= 2) {
+        int numThreads = (N + 2 * twod - 1) / (2 * twod);
+        int blocks = (numThreads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+        downsweep_kernel<<<blocks, THREADS_PER_BLOCK>>>(result, twod, numThreads);
+    }
 }
 
 
@@ -141,6 +182,22 @@ double cudaScanThrust(int* inarray, int* end, int* resultarray) {
 }
 
 
+// flags[i] = 1 where a repeat starts at i. The `i + 1 < length` test is what stops us
+// reading past the real end of the input (the buffer is longer: rounded to a power of 2).
+__global__ void flag_repeats_kernel(const int* input, int length, int* flags) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < length)
+        flags[i] = (i + 1 < length && input[i] == input[i + 1]) ? 1 : 0;
+}
+
+// After the exclusive scan, scanned[i+1] - scanned[i] is the original flag of i, and
+// scanned[i] is how many repeats come before i, i.e. i's slot in the compact output.
+__global__ void scatter_repeats_kernel(const int* scanned, int length, int* output) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i + 1 < length && scanned[i] != scanned[i + 1])
+        output[scanned[i]] = i;
+}
+
 // find_repeats --
 //
 // Given an array of integers `device_input`, returns an array of all
@@ -161,7 +218,20 @@ int find_repeats(int* device_input, int length, int* device_output) {
     // must ensure that the results of find_repeats are correct given
     // the actual array length.
 
-    return 0; 
+    int blocks = (length + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+
+    flag_repeats_kernel<<<blocks, THREADS_PER_BLOCK>>>(device_input, length, device_output);
+    exclusive_scan(device_output, length, device_output);  // in place
+
+    // The input is no longer needed (flags can be recovered from the scan), so reuse its
+    // buffer for the compacted indices instead of paying for a cudaMalloc in the timed region.
+    scatter_repeats_kernel<<<blocks, THREADS_PER_BLOCK>>>(device_output, length, device_input);
+
+    // The last element can never start a repeat, so the scan's last entry is the total.
+    int count;
+    cudaMemcpy(&count, device_output + length - 1, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaMemcpy(device_output, device_input, count * sizeof(int), cudaMemcpyDeviceToDevice);
+    return count;
 }
 
 
