@@ -14,6 +14,17 @@
 #include "sceneLoader.h"
 #include "util.h"
 
+// Error-checking wrapper from the Stanford handout: a failed CUDA call stops the program
+// at the line that failed instead of surfacing later as a wrong image.
+#define cudaCheckError(ans) { cudaAssert((ans), __FILE__, __LINE__); }
+inline void cudaAssert(cudaError_t code, const char *file, int line, bool abort=true)
+{
+    if (code != cudaSuccess) {
+        fprintf(stderr, "CUDA Error: %s at %s:%d\n", cudaGetErrorString(code), file, line);
+        if (abort) exit(code);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////
 // Putting all the cuda kernels here
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -55,6 +66,9 @@ __constant__ float  cuConstColorRamp[COLOR_MAP_SIZE][3];
 // file simpler and to seperate code that should not be modified
 #include "noiseCuda.cu_inl"
 #include "lookupColor.cu_inl"
+
+// One thread per pixel, in BLOCK_DIM x BLOCK_DIM thread blocks.
+#define BLOCK_DIM 16
 
 
 // kernelClearImageSnowflake -- (CUDA device code)
@@ -314,17 +328,18 @@ __global__ void kernelAdvanceSnowflake() {
 
 // shadePixel -- (CUDA device code)
 //
-// given a pixel and a circle, determines the contribution to the
-// pixel from the circle.  Update of the image is done in this
-// function.  Called by kernelRenderCircles()
+// given a pixel and a circle, blends the circle's contribution into
+// `pixel`, a colour held in a register by the one thread that owns
+// this pixel. `c` is the circle: position in x,y,z and radius in w.
+// The arithmetic is the starter code's, unchanged.
 __device__ __inline__ void
-shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
+shadePixel(int circleIndex, float2 pixelCenter, float4 c, bool snow, float4& pixel) {
 
-    float diffX = p.x - pixelCenter.x;
-    float diffY = p.y - pixelCenter.y;
+    float diffX = c.x - pixelCenter.x;
+    float diffY = c.y - pixelCenter.y;
     float pixelDist = diffX * diffX + diffY * diffY;
 
-    float rad = cuConstRendererParams.radius[circleIndex];;
+    float rad = c.w;
     float maxDist = rad * rad;
 
     // circle does not contribute to the image
@@ -334,15 +349,9 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
     float3 rgb;
     float alpha;
 
-    // there is a non-zero contribution.  Now compute the shading value
-
-    // suggestion: This conditional is in the inner loop.  Although it
-    // will evaluate the same for all threads, there is overhead in
-    // setting up the lane masks etc to implement the conditional.  It
-    // would be wise to perform this logic outside of the loop next in
-    // kernelRenderCircles.  (If feeling good about yourself, you
-    // could use some specialized template magic).
-    if (cuConstRendererParams.sceneName == SNOWFLAKES || cuConstRendererParams.sceneName == SNOWFLAKES_SINGLE_FRAME) {
+    // there is a non-zero contribution.  Now compute the shading value.
+    // `snow` is computed once per kernel and is the same for every thread.
+    if (snow) {
 
         const float kCircleMaxAlpha = .5f;
         const float falloffScale = 4.f;
@@ -350,7 +359,7 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
         float normPixelDist = sqrt(pixelDist) / rad;
         rgb = lookupColor(normPixelDist);
 
-        float maxAlpha = .6f + .4f * (1.f-p.z);
+        float maxAlpha = .6f + .4f * (1.f-c.z);
         maxAlpha = kCircleMaxAlpha * fmaxf(fminf(maxAlpha, 1.f), 0.f); // kCircleMaxAlpha * clamped value
         alpha = maxAlpha * exp(-1.f * falloffScale * normPixelDist * normPixelDist);
 
@@ -363,68 +372,44 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
 
     float oneMinusAlpha = 1.f - alpha;
 
-    // BEGIN SHOULD-BE-ATOMIC REGION
-    // global memory read
-
-    float4 existingColor = *imagePtr;
-    float4 newColor;
-    newColor.x = alpha * rgb.x + oneMinusAlpha * existingColor.x;
-    newColor.y = alpha * rgb.y + oneMinusAlpha * existingColor.y;
-    newColor.z = alpha * rgb.z + oneMinusAlpha * existingColor.z;
-    newColor.w = alpha + existingColor.w;
-
-    // global memory write
-    *imagePtr = newColor;
-
-    // END SHOULD-BE-ATOMIC REGION
+    // No longer needs to be atomic: only this pixel's own thread ever touches `pixel`.
+    pixel.x = alpha * rgb.x + oneMinusAlpha * pixel.x;
+    pixel.y = alpha * rgb.y + oneMinusAlpha * pixel.y;
+    pixel.z = alpha * rgb.z + oneMinusAlpha * pixel.z;
+    pixel.w = alpha + pixel.w;
 }
 
-// kernelRenderCircles -- (CUDA device code)
+// kernelRenderPixels -- (CUDA device code)
 //
-// Each thread renders a circle.  Since there is no protection to
-// ensure order of update or mutual exclusion on the output image, the
-// resulting image will be incorrect.
-__global__ void kernelRenderCircles() {
+// Correct-but-slow baseline: one thread per pixel, and every thread walks ALL
+// circles in index order. Atomicity holds because only this thread touches its
+// pixel; order holds because the loop runs in circle order. It is slow because
+// every pixel tests every circle, even circles nowhere near it.
+__global__ void kernelRenderPixels() {
 
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    const int width = cuConstRendererParams.imageWidth;
+    const int height = cuConstRendererParams.imageHeight;
+    const bool snow = cuConstRendererParams.sceneName == SNOWFLAKES ||
+                      cuConstRendererParams.sceneName == SNOWFLAKES_SINGLE_FRAME;
 
-    if (index >= cuConstRendererParams.numCircles)
+    int pixelX = blockIdx.x * blockDim.x + threadIdx.x;
+    int pixelY = blockIdx.y * blockDim.y + threadIdx.y;
+    if (pixelX >= width || pixelY >= height)
         return;
 
-    int index3 = 3 * index;
+    // same expression as the CPU reference, so borderline pixels round the same way
+    float2 pixelCenter = make_float2((1.f / width) * (static_cast<float>(pixelX) + 0.5f),
+                                     (1.f / height) * (static_cast<float>(pixelY) + 0.5f));
+    float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * width + pixelX)]);
+    float4 pixel = *imgPtr;
 
-    // read position and radius
-    float3 p = *(float3*)(&cuConstRendererParams.position[index3]);
-    float  rad = cuConstRendererParams.radius[index];
-
-    // compute the bounding box of the circle. The bound is in integer
-    // screen coordinates, so it's clamped to the edges of the screen.
-    short imageWidth = cuConstRendererParams.imageWidth;
-    short imageHeight = cuConstRendererParams.imageHeight;
-    short minX = static_cast<short>(imageWidth * (p.x - rad));
-    short maxX = static_cast<short>(imageWidth * (p.x + rad)) + 1;
-    short minY = static_cast<short>(imageHeight * (p.y - rad));
-    short maxY = static_cast<short>(imageHeight * (p.y + rad)) + 1;
-
-    // a bunch of clamps.  Is there a CUDA built-in for this?
-    short screenMinX = (minX > 0) ? ((minX < imageWidth) ? minX : imageWidth) : 0;
-    short screenMaxX = (maxX > 0) ? ((maxX < imageWidth) ? maxX : imageWidth) : 0;
-    short screenMinY = (minY > 0) ? ((minY < imageHeight) ? minY : imageHeight) : 0;
-    short screenMaxY = (maxY > 0) ? ((maxY < imageHeight) ? maxY : imageHeight) : 0;
-
-    float invWidth = 1.f / imageWidth;
-    float invHeight = 1.f / imageHeight;
-
-    // for all pixels in the bonding box
-    for (int pixelY=screenMinY; pixelY<screenMaxY; pixelY++) {
-        float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * imageWidth + screenMinX)]);
-        for (int pixelX=screenMinX; pixelX<screenMaxX; pixelX++) {
-            float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
-                                                 invHeight * (static_cast<float>(pixelY) + 0.5f));
-            shadePixel(index, pixelCenterNorm, p, imgPtr);
-            imgPtr++;
-        }
+    for (int i = 0; i < cuConstRendererParams.numCircles; i++) {
+        float3 p = *(float3*)(&cuConstRendererParams.position[3 * i]);
+        shadePixel(i, pixelCenter, make_float4(p.x, p.y, p.z, cuConstRendererParams.radius[i]),
+                   snow, pixel);
     }
+
+    *imgPtr = pixel;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -520,11 +505,11 @@ CudaRenderer::setup() {
     // See the CUDA Programmer's Guide for descriptions of
     // cudaMalloc and cudaMemcpy
 
-    cudaMalloc(&cudaDevicePosition, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceVelocity, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceColor, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceRadius, sizeof(float) * numCircles);
-    cudaMalloc(&cudaDeviceImageData, sizeof(float) * 4 * image->width * image->height);
+    cudaCheckError(cudaMalloc(&cudaDevicePosition, sizeof(float) * 3 * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceVelocity, sizeof(float) * 3 * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceColor, sizeof(float) * 3 * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceRadius, sizeof(float) * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceImageData, sizeof(float) * 4 * image->width * image->height));
 
     cudaMemcpy(cudaDevicePosition, position, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
     cudaMemcpy(cudaDeviceVelocity, velocity, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
@@ -636,10 +621,11 @@ CudaRenderer::advanceAnimation() {
 void
 CudaRenderer::render() {
 
-    // 256 threads per block is a healthy number
-    dim3 blockDim(256, 1);
-    dim3 gridDim((numCircles + blockDim.x - 1) / blockDim.x);
+    // one thread per pixel; round up so partial edge blocks are covered
+    dim3 blockDim(BLOCK_DIM, BLOCK_DIM);
+    dim3 gridDim((image->width + BLOCK_DIM - 1) / BLOCK_DIM,
+                 (image->height + BLOCK_DIM - 1) / BLOCK_DIM);
 
-    kernelRenderCircles<<<gridDim, blockDim>>>();
-    cudaDeviceSynchronize();
+    kernelRenderPixels<<<gridDim, blockDim>>>();
+    cudaCheckError(cudaDeviceSynchronize());  // also reports a failed launch
 }
