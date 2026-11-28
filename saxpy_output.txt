@@ -1,0 +1,14 @@
+---------------------------------------------------------
+Found 1 CUDA devices
+Device 0: Tesla T4
+   SMs:        40
+   Global mem: 14913 MB
+   CUDA Cap:   7.5
+---------------------------------------------------------
+Running 3 timing tests:
+Effective BW by CUDA saxpy: 283.284 ms		[3.945 GB/s]
+Kernel-only time:           4.813 ms		[232.195 GB/s]
+Effective BW by CUDA saxpy: 289.941 ms		[3.855 GB/s]
+Kernel-only time:           4.684 ms		[238.595 GB/s]
+Effective BW by CUDA saxpy: 288.712 ms		[3.871 GB/s]
+Kernel-only time:           4.685 ms		[238.523 GB/s]

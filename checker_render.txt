@@ -1,0 +1,57 @@
+
+Running scene: rgb...
+[rgb] Correctness passed!
+[rgb] Student times:  [0.2798, 0.276, 0.2749]
+[rgb] Reference times:  [0.2774, 0.2687, 0.2769]
+
+Running scene: rand10k...
+[rand10k] Correctness passed!
+[rand10k] Student times:  [1.9231, 2.0213, 2.0299]
+[rand10k] Reference times:  [3.2095, 3.0902, 3.0754]
+
+Running scene: rand100k...
+[rand100k] Correctness passed!
+[rand100k] Student times:  [25.8349, 23.9096, 23.9157]
+[rand100k] Reference times:  [44.8032, 39.1601, 39.2471]
+
+Running scene: pattern...
+[pattern] Correctness passed!
+[pattern] Student times:  [0.3445, 0.3373, 0.379]
+[pattern] Reference times:  [1.0484, 0.5201, 0.507]
+
+Running scene: snowsingle...
+[snowsingle] Correctness passed!
+[snowsingle] Student times:  [8.5602, 8.575, 10.0303]
+[snowsingle] Reference times:  [39.5029, 33.1012, 32.7293]
+
+Running scene: biglittle...
+[biglittle] Correctness passed!
+[biglittle] Student times:  [17.3068, 16.047, 13.6456]
+[biglittle] Reference times:  [17.3703, 17.3959, 18.7783]
+
+Running scene: rand1M...
+[rand1M] Correctness passed!
+[rand1M] Student times:  [83.7164, 76.012, 76.0107]
+[rand1M] Reference times:  [230.2451, 230.8121, 230.4842]
+
+Running scene: micro2M...
+[micro2M] Correctness passed!
+[micro2M] Student times:  [129.8119, 129.7713, 129.9474]
+[micro2M] Reference times:  [438.3803, 438.6516, 438.5437]
+------------
+Score table:
+------------
+--------------------------------------------------------------------------
+| Scene Name      | Ref Time (T_ref) | Your Time (T)   | Score           |
+--------------------------------------------------------------------------
+| rgb             | 0.2687           | 0.2749          | 9               |
+| rand10k         | 3.0754           | 1.9231          | 9               |
+| rand100k        | 39.1601          | 23.9096         | 9               |
+| pattern         | 0.507            | 0.3373          | 9               |
+| snowsingle      | 32.7293          | 8.5602          | 9               |
+| biglittle       | 17.3703          | 13.6456         | 9               |
+| rand1M          | 230.2451         | 76.0107         | 9               |
+| micro2M         | 438.3803         | 129.7713        | 9               |
+--------------------------------------------------------------------------
+|                                    | Total score:    | 72/72           |
+--------------------------------------------------------------------------
