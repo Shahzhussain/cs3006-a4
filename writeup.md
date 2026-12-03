@@ -35,12 +35,15 @@ one-time costs for loading the module, so I use runs 2–3. The program prints b
 multiplying by 2³⁰/10⁹ = 1.0737 converts that to decimal GB/s. Kernel only: 238.6 × 1.0737 = **256.2 GB/s**.
 Overall: 3.86 × 1.0737 = **4.15 GB/s**.
 
-**Question 1.** My Assignment 2 SAXPY (CS149 A1 Program 5) ran on <mark>[A2 machine, e.g. the Intel Core i5-8350U
-VMware VM declared in A1]</mark>. The numbers above come from a different machine: Colab's 2-vCPU Xeon host with a
-T4. Program 5 uses N = 20 M and counts 4·N·4 bytes, while this program uses N = 100 M and counts 3·N·4 bytes, so
-I compare bandwidth, not time. My best CPU result (ISPC with tasks) was <mark>[X] GB/s</mark>. The GPU kernel alone
-reaches 256 GB/s, far above anything a laptop's DRAM can supply. End to end, though, the GPU version achieves
-only 4.15 GB/s, which is no better than the CPU and most likely worse. SAXPY performs 2 flops per 12 bytes, so every
+**Question 1.** My Assignment 2 SAXPY (CS149 A1 Program 5) ran in an Ubuntu 24.04 VM on an Intel Core i5-10310U
+with 16 GB RAM. The numbers above come from a different machine: Colab's 2-vCPU Xeon host with a T4. My A2 report
+did not record the SAXPY GB/s figures and I did not rerun it for this assignment, so I cannot quote a measured CPU number.
+Instead I compare against the CPU's memory ceiling: dual-channel DDR4-2666 gives at most 2 × 8 B × 2666 MT/s =
+**42.7 GB/s** (theoretical, not measured). That is an upper bound for any CPU SAXPY, since
+Program 5 is bandwidth-bound too. I compare bandwidth, not time, because Program 5 uses N = 20 M and counts
+4·N·4 bytes, while this program uses N = 100 M and counts 3·N·4 bytes. The GPU kernel alone reaches 256 GB/s, at
+least 6× above that ceiling. End to end, though, the GPU version achieves only 4.15 GB/s, about 10× below the
+CPU's ceiling, so the CPU version would very likely win. SAXPY performs 2 flops per 12 bytes, so every
 version of it is limited by memory bandwidth, not arithmetic. The T4's DRAM is much faster than the CPU's, but
 before the GPU can use it the data must cross PCIe, which is slower than the CPU's own memory bus. For a single
 SAXPY, moving the data to the GPU costs far more than the computation it saves. The GPU only wins when data stays
